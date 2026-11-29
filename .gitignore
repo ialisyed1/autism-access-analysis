@@ -1,0 +1,10 @@
+data/raw/
+*.csv
+*.dta
+*.zip
+*.xlsx
+*.duckdb
+.Rhistory
+.RData
+.venv/
+.DS_Store
