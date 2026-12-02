@@ -3,6 +3,7 @@
 - NPPES file: November 2026 (V2)
 - ZIP → county: Census 2020 ZCTA-to-county relationship file (`data/raw/zcta_county_2020.txt`)
 - Rural-urban: USDA ERS 2023 Rural-Urban Continuum Codes (`data/raw/rucc_2023.csv`)
+- BCBA totals: BACB region-specific certificant data, BCBA column, fetched 2026-12-02 from https://services.bacb.com/o.php?page=101134 (`data/raw/bacb_state_bcba_2026.csv`). US total 80,163 (incl. 50 in territories) + 3,063 BCBA-D. Worldwide 88,013 as of 2026-10-01 (bacb.com/bacb-certificant-data).
 - Population: Census county population by age, cc-est2024-agesex-all, YEAR=6 = July 1, 2024 (`data/raw/county_agesex_2024.csv`)
 
 ## Decisions
@@ -15,7 +16,9 @@
 - 2026-12-02: Main measure is BCBAs (taxonomy 103K00000X) per 10,000 children, matching the project question ("behavior analysts per child"). Technicians are excluded from it: they can't bill independently and would swamp the count (606k vs 111k).
 - 2026-12-02: Rural = USDA RUCC 4–9 (nonmetro); Metro = RUCC 1–3. Also split rural into next-to-metro (4, 6, 8) and remote (5, 7, 9).
 - 2026-12-02: Report both the pooled rate (all BCBAs / all children in the group) and the median county rate (typical county).
-- To check: NPPES lists 110,919 active BCBA-coded providers. That may be higher than the BACB's certificant count, because NPPES records aren't always removed when someone stops practicing. Compare with BACB numbers.
+- 2026-12-02: Checked NPPES against the BACB. NPPES overcounts BCBAs: 109,756 in 50 states + DC vs 80,113 BACB-certified (1.37×). Causes: stale records, technicians using the behavior analyst code, 68,863 records with blank credentials.
+- 2026-12-02: The BACB count is treated as the true number. NPPES is used only for WHERE within a state BCBAs are: county counts are scaled so each state adds up to its BACB total (`scripts/02_adjust_bcba_to_bacb.py`). Also dropped 2,527 NPPES BCBA records whose credential says RBT/BCaBA and not BCBA.
+- Caveat: the adjustment assumes NPPES overcounts evenly across counties within a state. Nevada (6.6×), Oklahoma (4.2×) and New Mexico (4.1×) are far off and worth a closer look.
 - 2026-12-02: Moved script to `1_provider_deserts/scripts/` to match the guide's folder layout.
 - Caution: very small counties have unstable rates (smallest has 6 children). Consider a minimum child population before ranking counties.
 
@@ -31,3 +34,7 @@
 - BCBAs per 10k children: Metro 16.80 (1,179 counties) vs Rural 4.22 (1,956 counties), so rural is ~4× lower
 - Counties with zero BCBAs: Metro 238 (20.2%, 1.1M children) vs Rural 1,170 (59.8%, 3.5M children)
 - Rural next-to-metro: 4.15 per 10k, 53.0% zero-BCBA; rural remote: 4.38 per 10k, 67.7% zero-BCBA
+- (The rates above are raw NPPES. The adjusted ones below are the ones to report.)
+- NPPES BCBA records 110,919 → 108,392 after dropping RBT/BCaBA credentials
+- Adjusted to BACB: 78,540 BCBAs in county table (CT excluded)
+- **Adjusted BCBAs per 10k children: Metro 12.02 vs Rural 3.33 (~3.6× lower). Median county: Metro 4.48, Rural 0.00. Zero-BCBA counties: Metro 240, Rural 1,186**
