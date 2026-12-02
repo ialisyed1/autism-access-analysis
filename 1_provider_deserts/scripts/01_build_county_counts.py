@@ -5,20 +5,24 @@ Inputs (data/raw/):
   npidata_autism_providers.csv   NPPES Nov 2026, pre-filtered to 9 taxonomy codes
   zcta_county_2020.txt           Census 2020 ZCTA -> county relationship file
   county_agesex_2024.csv         Census county population by age (cc-est2024-agesex-all)
+  rucc_2023.csv                  USDA 2023 Rural-Urban Continuum Codes
 
 Outputs (data/clean/):
   providers_clean.csv            one row per provider kept, with county
-  county_provider_counts.csv     one row per county: counts + rate per 10k children
+  county_provider_counts.csv     one row per county: counts, rates per 10k children,
+                                 rural/urban label
+
+Main measure: BCBAs (taxonomy 103K00000X) per 10,000 children.
 
 Run from the project folder:
-  python 1_provider_deserts/01_build_county_counts.py
+  python 1_provider_deserts/scripts/01_build_county_counts.py
 """
 
 from pathlib import Path
 
 import duckdb
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]  # scripts/ -> 1_provider_deserts/ -> project root
 RAW = ROOT / "data" / "raw"
 CLEAN = ROOT / "data" / "clean"
 CLEAN.mkdir(parents=True, exist_ok=True)
@@ -26,6 +30,7 @@ CLEAN.mkdir(parents=True, exist_ok=True)
 NPPES = RAW / "npidata_autism_providers.csv"
 ZCTA_COUNTY = RAW / "zcta_county_2020.txt"
 COUNTY_POP = RAW / "county_agesex_2024.csv"
+RUCC = RAW / "rucc_2023.csv"
 
 # Taxonomy code -> (short label, group used in the analysis)
 TAXONOMY = {
@@ -147,6 +152,25 @@ con.execute(f"""
 """)
 counts["4. Counties in population file (excluding Connecticut)"] = n("county_pop")
 
+# ------------------------------------------------ 5b. Rural-urban codes (USDA)
+# File is "long": one row per county per attribute. Keep the RUCC_2023 rows.
+# Codes 1-3 = metro (urban); 4-9 = nonmetro (rural). Nonmetro codes 4/6/8 are
+# next to a metro area, 5/7/9 are not (remote).
+con.execute(f"""
+    CREATE TABLE rucc AS
+    SELECT
+        FIPS AS county_fips,
+        CAST(Value AS INTEGER) AS rucc_2023,
+        CASE WHEN CAST(Value AS INTEGER) <= 3 THEN 'Metro' ELSE 'Rural' END AS metro_rural,
+        CASE
+            WHEN CAST(Value AS INTEGER) <= 3             THEN '1 Metro'
+            WHEN CAST(Value AS INTEGER) IN (4, 6, 8)     THEN '2 Rural, next to metro'
+            ELSE                                              '3 Rural, remote'
+        END AS rurality
+    FROM read_csv('{RUCC}', header = true, all_varchar = true)
+    WHERE Attribute = 'RUCC_2023'
+""")
+
 # --------------------------------------------- 6. Count providers per county
 # Start from the population file so counties with ZERO providers still appear.
 con.execute("""
@@ -154,6 +178,7 @@ con.execute("""
     WITH c AS (
         SELECT county_fips,
                count(*)                                         AS providers_total,
+               count(*) FILTER (WHERE taxonomy_code = '103K00000X')  AS providers_bcba,
                count(*) FILTER (WHERE provider_group = 'diagnostic') AS providers_diagnostic,
                count(*) FILTER (WHERE provider_group = 'aba')         AS providers_aba,
                count(*) FILTER (WHERE provider_group = 'therapy')     AS providers_therapy
@@ -161,17 +186,23 @@ con.execute("""
         GROUP BY county_fips
     )
     SELECT
-        cp.county_fips, cp.state_name, cp.county_name, cp.pop_2024, cp.children_2024,
+        cp.county_fips, cp.state_name, cp.county_name,
+        r.rucc_2023, r.metro_rural, r.rurality,
+        cp.pop_2024, cp.children_2024,
+        coalesce(c.providers_bcba, 0)       AS providers_bcba,
         coalesce(c.providers_total, 0)      AS providers_total,
         coalesce(c.providers_diagnostic, 0) AS providers_diagnostic,
         coalesce(c.providers_aba, 0)        AS providers_aba,
         coalesce(c.providers_therapy, 0)    AS providers_therapy,
         -- rates per 10,000 children (under 18)
+        round(coalesce(c.providers_bcba, 0)       * 10000.0 / cp.children_2024, 2) AS bcba_per_10k_children,
         round(coalesce(c.providers_total, 0)      * 10000.0 / cp.children_2024, 2) AS total_per_10k_children,
         round(coalesce(c.providers_diagnostic, 0) * 10000.0 / cp.children_2024, 2) AS diagnostic_per_10k_children,
         round(coalesce(c.providers_aba, 0)        * 10000.0 / cp.children_2024, 2) AS aba_per_10k_children,
         round(coalesce(c.providers_therapy, 0)    * 10000.0 / cp.children_2024, 2) AS therapy_per_10k_children
-    FROM county_pop cp LEFT JOIN c USING (county_fips)
+    FROM county_pop cp
+    LEFT JOIN c USING (county_fips)
+    LEFT JOIN rucc r USING (county_fips)
     ORDER BY cp.county_fips
 """)
 
@@ -185,6 +216,9 @@ lost = con.execute("""
 counts["5. Providers in counties missing from population file (dropped)"] = lost
 counts["6. Providers counted in county table"] = con.execute(
     "SELECT sum(providers_total) FROM county_counts"
+).fetchone()[0]
+counts["7. Counties with no rural-urban code"] = con.execute(
+    "SELECT count(*) FROM county_counts WHERE rucc_2023 IS NULL"
 ).fetchone()[0]
 
 # ------------------------------------------------------------------ 7. Save
@@ -218,10 +252,40 @@ print(con.execute("""
 print("\n=== National rate per 10,000 children ===")
 print(con.execute("""
     SELECT sum(children_2024) AS children,
+           round(sum(providers_bcba)       * 10000.0 / sum(children_2024), 2) AS bcba,
            round(sum(providers_diagnostic) * 10000.0 / sum(children_2024), 2) AS diagnostic,
            round(sum(providers_aba)        * 10000.0 / sum(children_2024), 2) AS aba,
            round(sum(providers_therapy)    * 10000.0 / sum(children_2024), 2) AS therapy
     FROM county_counts
+""").df().to_string(index=False))
+
+# ------------------------------------------- 9. MAIN QUESTION: rural vs metro
+# Pooled rate = all BCBAs in the group / all children in the group.
+# Median county rate = the typical county (not pulled up by big cities).
+RURAL_SQL = """
+    SELECT {group_col} AS area,
+           count(*)                                                  AS counties,
+           sum(children_2024)                                        AS children,
+           sum(providers_bcba)                                       AS bcbas,
+           round(sum(providers_bcba) * 10000.0 / sum(children_2024), 2) AS bcba_per_10k_children,
+           round(median(bcba_per_10k_children), 2)                   AS median_county_rate,
+           count(*) FILTER (WHERE providers_bcba = 0)                AS counties_zero_bcba,
+           round(100.0 * count(*) FILTER (WHERE providers_bcba = 0) / count(*), 1) AS pct_counties_zero_bcba,
+           sum(children_2024) FILTER (WHERE providers_bcba = 0)      AS children_in_zero_bcba_counties
+    FROM county_counts WHERE rucc_2023 IS NOT NULL
+    GROUP BY 1 ORDER BY 1
+"""
+print("\n=== MAIN RESULT: BCBAs per 10,000 children, metro vs rural ===")
+print(con.execute(RURAL_SQL.format(group_col="metro_rural")).df().to_string(index=False))
+
+print("\n=== Same, splitting rural into next-to-metro vs remote ===")
+print(con.execute(RURAL_SQL.format(group_col="rurality")).df().to_string(index=False))
+
+print("\n=== 10 counties with the most children and ZERO BCBAs ===")
+print(con.execute("""
+    SELECT state_name, county_name, metro_rural, children_2024
+    FROM county_counts WHERE providers_bcba = 0
+    ORDER BY children_2024 DESC LIMIT 10
 """).df().to_string(index=False))
 
 print(f"\nSaved: {CLEAN / 'providers_clean.csv'}")
